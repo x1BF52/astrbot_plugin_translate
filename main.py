@@ -19,10 +19,20 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star
 from astrbot.core.star.filter.command import GreedyStr
 
+from .astrbot_compat import (
+    PLUGIN_REGISTRY,
+    custom_filter_decorator,
+    extract_quoted_images_via_astrbot,
+    extract_quoted_text_via_astrbot,
+    get_astrbot_temp_dir,
+    matches_registered_command,
+    sync_command_filters,
+)
 from .translator import (
     DEFAULT_VOICE_FLAGS,
     LANG_LABELS,
     PROVIDER_PRESETS,
+    NoAstrBotProviderError,
     SpeechResult,
     TranslationError,
     TranslationResult,
@@ -37,6 +47,7 @@ from .translator import (
     redact_config_secrets,
     resolve_ai_provider_choice,
     select_speech_target,
+    validate_image_ref_sync,
 )
 
 _CMD_PREFIX_PATTERN = re.compile(r"\s*\[MSG_ID:[^\]]+\]\s*$")
@@ -46,25 +57,22 @@ _QQ_OFFICIAL_IMAGE_URL_PATTERN = re.compile(
 _DEFAULT_NORMAL_TRIGGERS = ("/fy", "/翻译")
 _DEFAULT_AI_TRIGGERS = ("/aify", "/ai翻译")
 _WAKE_SCHEMA_VERSION = 2
-_ACTIVE_PLUGIN: "TranslatePlugin | None" = None
 
 _BaseCustomFilter = getattr(filter, "CustomFilter", object)
 
 
 def _custom_filter_decorator(filter_cls):
-    deco = getattr(filter, "custom_filter", None)
-    if callable(deco):
-        return deco(filter_cls)
-    return lambda fn: fn
+    return custom_filter_decorator(filter, filter_cls)
 
 
 class _DynamicWakeFilter(_BaseCustomFilter):
     """Match user-configured custom wake words without duplicating default @filter.command hits."""
 
     def filter(self, event: AstrMessageEvent, cfg: Any) -> bool:
-        plugin = _ACTIVE_PLUGIN
+        plugin = PLUGIN_REGISTRY.get_active(__name__)
         if plugin is None:
             return False
+        plugin._ensure_command_filters_synced()
         if plugin._matches_registered_command(event, cfg):
             return False
         matched = plugin._match_custom_wake_trigger(event, cfg)
@@ -79,12 +87,13 @@ class TranslatePlugin(Star):
     """AstrBot 翻译插件：支持 /fy、/翻译、/aify 与自定义唤醒词，内置常见免费 API 与多模态/语音能力。"""
 
     def __init__(self, context: Context, config: AstrBotConfig | dict | None = None):
-        global _ACTIVE_PLUGIN
         super().__init__(context)
         self.config: dict[str, Any] = config if config is not None else {}
         self._session: aiohttp.ClientSession | None = None
+        self._terminated: bool = False
         self._service = TranslationService(self._get_session)
-        _ACTIVE_PLUGIN = self
+        self._synced_wake_snapshot: tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]] | None = None
+        PLUGIN_REGISTRY.register(self.__module__, self)
         self._migrate_wake_settings()
         self._sync_command_filters()
 
@@ -173,22 +182,23 @@ class TranslatePlugin(Star):
 
     async def initialize(self) -> None:
         """Initialize shared HTTP client session and sync custom command aliases on load."""
-        global _ACTIVE_PLUGIN
-        _ACTIVE_PLUGIN = self
+        self._terminated = False
+        PLUGIN_REGISTRY.register(self.__module__, self)
         await self._get_session()
         self._sync_command_filters()
 
     async def terminate(self) -> None:
         """Close shared HTTP client session when plugin unloads or reloads."""
-        global _ACTIVE_PLUGIN
-        if _ACTIVE_PLUGIN is self:
-            _ACTIVE_PLUGIN = None
+        self._terminated = True
+        PLUGIN_REGISTRY.unregister(self.__module__, self)
         if self._session and not self._session.closed:
             await self._session.close()
         self._session = None
 
     async def _get_session(self) -> aiohttp.ClientSession:
         """Lazily create and return a reusable aiohttp ClientSession."""
+        if self._terminated:
+            raise TranslationError("翻译插件已停止运行")
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession(trust_env=True)
         return self._session
@@ -278,22 +288,26 @@ class TranslatePlugin(Star):
             return stripped
         return None
 
-    def _sync_command_filters(self) -> None:
-        """Synchronize configured custom command words onto AstrBot CommandFilter descriptors."""
-        try:
-            from astrbot.core.star.filter.command import CommandFilter
-            from astrbot.core.star.star_handler import star_handlers_registry
-        except Exception:
-            return
-
-        prefixes: list[str] = ["/"]
+    def _current_global_wake_prefixes(self) -> list[str]:
         try:
             cfg = self.context.get_config()
             if isinstance(cfg, dict) and isinstance(cfg.get("wake_prefix"), list):
-                prefixes = [str(p) for p in cfg["wake_prefix"] if isinstance(p, str)] or ["/"]
-        except Exception:
-            pass
+                return [str(p) for p in cfg["wake_prefix"] if isinstance(p, str)] or ["/"]
+        except Exception as exc:
+            logger.debug("读取 AstrBot wake_prefix 失败，使用默认 '/': %s", exc)
+        return ["/"]
 
+    def _ensure_command_filters_synced(self) -> None:
+        """Re-sync CommandFilter descriptors immediately if wake settings or prefixes changed."""
+        normal_raw, ai_raw = self._get_configured_triggers()
+        prefixes = self._current_global_wake_prefixes()
+        snap = (tuple(normal_raw), tuple(ai_raw), tuple(prefixes))
+        if snap != self._synced_wake_snapshot:
+            self._sync_command_filters()
+
+    def _sync_command_filters(self) -> None:
+        """Synchronize configured custom command words onto AstrBot CommandFilter descriptors."""
+        prefixes = self._current_global_wake_prefixes()
         normal_raw, ai_raw = self._get_configured_triggers()
 
         def _bare_cmds(items: list[str]) -> list[str]:
@@ -304,59 +318,21 @@ class TranslatePlugin(Star):
                     cmds.append(bare)
             return cmds
 
-        target_map = {
-            "translate_command": _bare_cmds(normal_raw),
-            "translate_ai_command": _bare_cmds(ai_raw),
-        }
-
-        for handler in star_handlers_registry:
-            if getattr(handler, "handler_module_path", None) != self.__module__:
-                continue
-            h_name = getattr(handler, "handler_name", "")
-            if h_name not in target_map:
-                continue
-            cmds = target_map[h_name]
-            for f in getattr(handler, "event_filters", []) or []:
-                if isinstance(f, CommandFilter):
-                    if not cmds:
-                        handler.enabled = False
-                    else:
-                        handler.enabled = True
-                        f.command_name = cmds[0]
-                        f.alias = set(cmds[1:])
-                        f._cmpl_cmd_names = None
+        if sync_command_filters(
+            self.__module__,
+            _bare_cmds(normal_raw),
+            _bare_cmds(ai_raw),
+        ):
+            self._synced_wake_snapshot = (tuple(normal_raw), tuple(ai_raw), tuple(prefixes))
 
     def _matches_registered_command(self, event: AstrMessageEvent, cfg: Any = None) -> bool:
         """Return True if our CommandFilter handlers already match this event."""
-        if not getattr(event, "is_at_or_wake_command", False):
-            return False
-        try:
-            from astrbot.core.star.filter.command import CommandFilter
-            from astrbot.core.star.star_handler import star_handlers_registry
-        except Exception:
-            return False
-
-        msg_str = re.sub(r"\s+", " ", (event.get_message_str() or "").strip())
-        if not msg_str:
-            return False
-        for handler in star_handlers_registry:
-            if getattr(handler, "handler_module_path", None) != self.__module__:
-                continue
-            if not getattr(handler, "enabled", True):
-                continue
-            if getattr(handler, "handler_name", "") not in {
-                "translate_command",
-                "translate_ai_command",
-            }:
-                continue
-            for f in getattr(handler, "event_filters", []) or []:
-                if isinstance(f, CommandFilter):
-                    if not f.custom_filter_ok(event, cfg):
-                        continue
-                    for full_cmd in f.get_complete_command_names():
-                        if msg_str == full_cmd or msg_str.startswith(f"{full_cmd} "):
-                            return True
-        return False
+        return matches_registered_command(
+            self.__module__,
+            event,
+            cfg=cfg,
+            wake_prefixes=self._get_wake_prefixes(event, cfg),
+        )
 
     @staticmethod
     def _match_trigger_prefix(text: str, trigger: str) -> bool:
@@ -472,16 +448,9 @@ class TranslatePlugin(Star):
         if not reply_seg:
             return ""
 
-        try:
-            from astrbot.core.utils.quoted_message_parser import (
-                extract_quoted_message_text,
-            )
-
-            extracted = await extract_quoted_message_text(event, reply_seg)
-            if isinstance(extracted, str) and extracted.strip():
-                return _CMD_PREFIX_PATTERN.sub("", extracted).strip()
-        except Exception:
-            pass
+        extracted = await extract_quoted_text_via_astrbot(event, reply_seg)
+        if extracted:
+            return _CMD_PREFIX_PATTERN.sub("", extracted).strip()
 
         msg_str = getattr(reply_seg, "message_str", "") or ""
         if msg_str.strip():
@@ -551,7 +520,24 @@ class TranslatePlugin(Star):
             return None
 
     async def _resolve_image_component(self, seg: Any) -> str | None:
-        """Convert an Image message component into a URL/base64/path string for multimodal LLM."""
+        """Convert an Image message component into a URL/base64/path string for multimodal LLM.
+
+        Pre-validates any explicit url/file/path attributes BEFORE invoking adapter
+        conversion methods so unsafe SSRF URLs or protected local paths cannot trigger I/O.
+        """
+        for attr in ("url", "file", "path"):
+            raw_val = getattr(seg, attr, None)
+            if isinstance(raw_val, str) and raw_val.strip():
+                candidate = raw_val.strip()
+                if candidate.startswith(("http://", "https://", "file://", "data:", "base64://")) or (
+                    os.path.isabs(candidate) and not candidate.startswith("//")
+                ):
+                    try:
+                        await asyncio.to_thread(validate_image_ref_sync, candidate)
+                    except TranslationError:
+                        # Skip adapter I/O and return raw ref so translate_images reports the exact security error
+                        return candidate
+
         if hasattr(seg, "convert_to_base64"):
             try:
                 b64 = await seg.convert_to_base64()
@@ -574,6 +560,15 @@ class TranslatePlugin(Star):
             if isinstance(val, str) and val.strip():
                 return val.strip()
         return None
+
+    def _has_direct_image_segment(self, event: AstrMessageEvent) -> bool:
+        image_cls = getattr(Comp, "Image", None)
+        if image_cls is None:
+            return False
+        try:
+            return any(isinstance(seg, image_cls) for seg in event.get_messages())
+        except Exception:
+            return False
 
     async def _extract_message_images(self, event: AstrMessageEvent) -> list[str]:
         """Extract image references directly attached to the current message."""
@@ -619,16 +614,8 @@ class TranslatePlugin(Star):
                     urls.append(s)
 
         if allow_remote:
-            try:
-                from astrbot.core.utils.quoted_message_parser import (
-                    extract_quoted_message_images,
-                )
-
-                extracted = await extract_quoted_message_images(event, reply_seg)
-                for ref in extracted or []:
-                    _add_url(ref)
-            except Exception:
-                pass
+            for ref in await extract_quoted_images_via_astrbot(event, reply_seg):
+                _add_url(ref)
 
         image_cls = getattr(Comp, "Image", None)
         if image_cls is not None:
@@ -740,9 +727,9 @@ class TranslatePlugin(Star):
                         umo=event.unified_msg_origin
                     )
                 except Exception as exc:
-                    raise TranslationError("AstrBot 未配置可用的大模型提供商") from exc
+                    raise NoAstrBotProviderError("AstrBot 未配置可用的大模型提供商") from exc
             if not provider_id:
-                raise TranslationError("AstrBot 未配置可用的大模型提供商")
+                raise NoAstrBotProviderError("AstrBot 未配置可用的大模型提供商")
             llm_kwargs: dict[str, Any] = {
                 "chat_provider_id": provider_id,
                 "prompt": prompt,
@@ -770,10 +757,10 @@ class TranslatePlugin(Star):
                         umo=event.unified_msg_origin
                     )
             except Exception as exc:
-                raise TranslationError("AstrBot 未配置可用的大模型提供商") from exc
+                raise NoAstrBotProviderError("AstrBot 未配置可用的大模型提供商") from exc
 
             if not provider:
-                raise TranslationError("AstrBot 未配置可用的大模型提供商")
+                raise NoAstrBotProviderError("AstrBot 未配置可用的大模型提供商")
 
             chat_kwargs: dict[str, Any] = {
                 "prompt": prompt,
@@ -867,15 +854,8 @@ class TranslatePlugin(Star):
         else:
             ext = ".mp3"
 
-        try:
-            from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
-
-            temp_dir = get_astrbot_temp_path()
-        except Exception:
-            temp_dir = tempfile.gettempdir()
-
-        os.makedirs(temp_dir, exist_ok=True)
-        temp_path = str(Path(temp_dir) / f"translate_tts_{uuid.uuid4().hex}{ext}")
+        temp_dir = get_astrbot_temp_dir()
+        temp_path = str(temp_dir / f"translate_tts_{uuid.uuid4().hex}{ext}")
         await asyncio.to_thread(Path(temp_path).write_bytes, speech.audio_bytes)
         if hasattr(event, "track_temporary_local_file"):
             event.track_temporary_local_file(temp_path)
@@ -933,7 +913,7 @@ class TranslatePlugin(Star):
                 f"- 发送图片或引用图片并发送 `{ex_cmd}`（可加目标语如 `{ex_cmd} 日语`）自动识图翻译\n"
                 f"{voice_line}"
                 f"- 引用任意消息并发送 `{ex_cmd}`（支持加目标语如 `{ex_cmd} en`）\n"
-                f"- 指定目标语：`{ex_cmd} 日语 你好` | `{ex_cmd} ->ja 你好` | `{ex_cmd} en->zh Hello`\n"
+                f"- 指定目标语：`{ex_cmd} 日语 你好` | `{ex_cmd} ja hello` | `{ex_cmd} 中译日 你好` | `{ex_cmd} 日→中 株式会社` | `{ex_cmd} -s ja -t zh 株式会社`\n"
                 f"- 查看支持语种：`{ex_cmd} --langs` | 配置状态：`{ex_cmd} --status` | 预设探活：`{ex_cmd} --check`\n\n"
                 f"**默认目标**：{target_desc}"
             )
@@ -955,12 +935,17 @@ class TranslatePlugin(Star):
             f"• 发送或引用图片并输入 {ex_cmd}（可加目标语如 {ex_cmd} 日语）自动识图翻译\n"
             f"{voice_line_plain}"
             f"• 引用任意消息并发送 {ex_cmd}（支持加目标语如 {ex_cmd} en）\n"
-            f"• 指定目标语：{ex_cmd} 日语 你好  |  {ex_cmd} ->ja 你好  |  {ex_cmd} en->zh Hello\n"
+            f"• 指定目标语：{ex_cmd} 日语 你好  |  {ex_cmd} ja hello  |  {ex_cmd} 中译日 你好  |  {ex_cmd} 日→中 株式会社  |  {ex_cmd} -s ja -t zh 株式会社\n"
             f"• 查看语种：{ex_cmd} --langs  |  配置状态：{ex_cmd} --status  |  预设探活：{ex_cmd} --check\n"
             f"默认目标：{target_desc}"
         )
 
+    def _primary_example_cmd(self) -> str:
+        normal_trigs, ai_trigs = self._get_configured_triggers()
+        return normal_trigs[0] if normal_trigs else (ai_trigs[0] if ai_trigs else "/fy")
+
     def _build_langs_text(self) -> str:
+        ex_cmd = self._primary_example_cmd()
         if self._use_markdown():
             pairs = [
                 f"{label} (`{code}`)"
@@ -970,7 +955,7 @@ class TranslatePlugin(Star):
             return (
                 "**支持的目标语种代码与名称**\n"
                 + "、".join(pairs)
-                + "\n\n用法示例：`/fy 日语 你好` | `/fy ->zh-TW 你好` | `/fy en->fr Hello`"
+                + f"\n\n用法示例：`{ex_cmd} 日语 你好` | `{ex_cmd} ja hello` | `{ex_cmd} 中译日 你好` | `{ex_cmd} 日→中 株式会社` | `{ex_cmd} -s ja -t zh 株式会社`"
             )
         pairs = [
             f"{label} ({code})"
@@ -980,7 +965,7 @@ class TranslatePlugin(Star):
         return (
             "支持的目标语种代码与名称：\n"
             + "、".join(pairs)
-            + "\n用法示例：/fy 日语 你好  |  /fy ->zh-TW 你好  |  /fy en->fr Hello"
+            + f"\n用法示例：{ex_cmd} 日语 你好  |  {ex_cmd} ja hello  |  {ex_cmd} 中译日 你好  |  {ex_cmd} 日→中 株式会社"
         )
 
     def _build_status_text(self) -> str:
@@ -990,7 +975,7 @@ class TranslatePlugin(Star):
         if primary_key == "astrbot_llm":
             active_url = "AstrBot 当前内置大模型"
         else:
-            active_url = custom_url or preset.default_url or "未配置"
+            active_url = redact_config_secrets(custom_url or preset.default_url or "未配置", self.config)
         default_target = str(self.config.get("default_target_lang") or "auto_zh_en")
         target_desc = (
             "智能中英互译" if default_target == "auto_zh_en" else get_lang_label(default_target)
@@ -1055,6 +1040,7 @@ class TranslatePlugin(Star):
             ("备用回退", fallback_line, False),
             ("代理模式", proxy, False),
         ]
+        ex_cmd = self._primary_example_cmd()
         if self._use_markdown():
             body = "\n".join(
                 f"- **{k}**：`{v}`" if is_code else f"- **{k}**：{v}"
@@ -1063,14 +1049,14 @@ class TranslatePlugin(Star):
             return (
                 "**当前翻译配置状态**\n"
                 f"{body}\n\n"
-                "提示：发送 `/fy --check` 可并发实测所有预设在当前网络下的可用性与延迟。\n"
+                f"提示：发送 `{ex_cmd} --check` 可并发实测所有预设在当前网络下的可用性与延迟。\n"
                 "可在 AstrBot 管理面板「插件管理 -> 多引擎翻译插件 -> 配置」中修改。"
             )
         body = "\n".join(f"• {k}：{v}" for k, v, _ in rows)
         return (
             "当前翻译配置状态：\n"
             f"{body}\n"
-            "提示：发送 /fy --check 可并发探活所有预设在当前网络下的可用性与延迟。\n"
+            f"提示：发送 {ex_cmd} --check 可并发探活所有预设在当前网络下的可用性与延迟。\n"
             "可在 AstrBot 管理面板「插件管理 -> 多引擎翻译插件 -> 配置」中切换预设免费 API 或填写自定义接口。"
         )
 
@@ -1098,12 +1084,12 @@ class TranslatePlugin(Star):
             for r in fail_list:
                 lines.append(f"- ❌ `{r.key}` {r.name}{_tag(r.key)} — {r.detail}")
             lines.append("")
-            lines.append("**免费开放平台 / 大模型（需 API Key）**")
+            lines.append("**免费开放平台 / 大模型（需 API Key，按配置推断，未实测）**")
             for r in key_req:
                 icon = "🔑" if r.status == "needs_key" else "✅"
                 lines.append(f"- {icon} `{r.key}` {r.name}{_tag(r.key)} — {r.detail}")
             lines.append("")
-            lines.append("**自建 / 内置扩展**")
+            lines.append("**自建 / 内置扩展（按配置推断，未实测）**")
             for r in self_hosted:
                 icon = "🤖" if r.status == "builtin" else "🏠"
                 lines.append(f"- {icon} `{r.key}` {r.name}{_tag(r.key)} — {r.detail}")
@@ -1112,18 +1098,18 @@ class TranslatePlugin(Star):
             return "\n".join(lines)
 
         lines = [
-            f"预设接口探活报告（免密可用 {len(ok_list)}/{len(keyless)}）：",
+            f"预设接口探活报告（免密实测可用 {len(ok_list)}/{len(keyless)}）：",
             "【免密免费接口（已实测）】",
         ]
         for r in ok_list:
             lines.append(f"  ✅ {r.name} ({r.key}){_tag(r.key)}：{r.detail}")
         for r in fail_list:
             lines.append(f"  ❌ {r.name} ({r.key}){_tag(r.key)}：{r.detail}")
-        lines.append("【需填免费 Key 的平台】")
+        lines.append("【需填免费 Key 的平台（按配置推断，未实测）】")
         for r in key_req:
             icon = "🔑" if r.status == "needs_key" else "✅"
             lines.append(f"  {icon} {r.name} ({r.key}){_tag(r.key)}：{r.detail}")
-        lines.append("【自建 / 内置扩展】")
+        lines.append("【自建 / 内置扩展（按配置推断，未实测）】")
         for r in self_hosted:
             icon = "🤖" if r.status == "builtin" else "🏠"
             lines.append(f"  {icon} {r.name} ({r.key}){_tag(r.key)}：{r.detail}")
@@ -1321,6 +1307,7 @@ class TranslatePlugin(Star):
                 event, txt, src_lbl, tgt_lbl, dict_mode=dict_mode
             )
 
+        session_scope = str(getattr(event, "unified_msg_origin", "") or "")
         try:
             return await self._service.translate(
                 text=content,
@@ -1329,8 +1316,9 @@ class TranslatePlugin(Star):
                 target_lang=target_lang,
                 llm_callback=llm_cb,
                 provider_override=provider_override,
+                cache_scope=session_scope,
             )
-        except TranslationError as ai_exc:
+        except NoAstrBotProviderError:
             plugin_llm_key = str(self.config.get("api_provider") or "")
             if (
                 force_ai
@@ -1338,7 +1326,6 @@ class TranslatePlugin(Star):
                 and not resolve_ai_provider_choice(self.config)
                 and plugin_llm_key
                 in {"openai_compat", "zhipu_free", "siliconflow_free", "groq_free"}
-                and "未配置可用的大模型提供商" in str(ai_exc)
             ):
                 return await self._service.translate(
                     text=content,
@@ -1347,6 +1334,7 @@ class TranslatePlugin(Star):
                     target_lang=target_lang,
                     llm_callback=llm_cb,
                     provider_override=plugin_llm_key,
+                    cache_scope=session_scope,
                 )
             raise
 
@@ -1358,13 +1346,15 @@ class TranslatePlugin(Star):
         force_ai: bool = False,
     ):
         """Shared execution path for /fy, /aify, and custom wake-word triggers."""
+        self._ensure_command_filters_synced()
         has_reply = self._has_reply_segment(event)
+        has_direct_image_seg = self._has_direct_image_segment(event)
         direct_images = await self._extract_message_images(event)
         raw_body = self._extract_raw_command_body(event, raw_text)
         parsed = parse_command_args(
             raw_body,
             has_reply=has_reply,
-            has_media=bool(direct_images),
+            has_media=bool(direct_images) or has_direct_image_seg,
             voice_flags=self._get_voice_triggers(),
         )
 
@@ -1383,6 +1373,9 @@ class TranslatePlugin(Star):
 
         content = parsed.text
         images = list(direct_images)
+        if not content and not images and has_direct_image_seg:
+            yield self._make_result(event, "检测到图片消息，但图片读取失败，请尝试重新发送图片。")
+            return
         if not content and not images and has_reply:
             content = await self._extract_reply_text(event)
             images = await self._extract_reply_images(
@@ -1392,7 +1385,7 @@ class TranslatePlugin(Star):
                 yield self._make_result(event, "引用的消息中没有检测到可翻译的文本或图片内容。")
                 return
         elif not images and has_reply:
-            images = await self._extract_reply_images(event, allow_remote=False)
+            images = await self._extract_reply_images(event, allow_remote=True)
 
         if not content and not images:
             yield self._make_result(event, self._build_help_text())
@@ -1436,7 +1429,7 @@ class TranslatePlugin(Star):
             return
         except Exception as exc:
             safe_msg = redact_config_secrets(str(exc), self.config)
-            logger.error("%s异常: %s", op_label, safe_msg, exc_info=True)
+            logger.error("%s异常 (%s): %s", op_label, type(exc).__name__, safe_msg)
             yield self._make_result(event, f"{op_label}时发生内部错误：{safe_msg}")
             return
 

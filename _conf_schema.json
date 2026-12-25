@@ -233,7 +233,7 @@
       "Lingva - https://lingva.ml/api/v1",
       "AstrBot 当前内置大模型"
     ],
-    "hint": "当主翻译 API 失败时按列表顺序依次兜底重试（会自动跳过当前主接口）。"
+    "hint": "当主翻译 API 失败时按列表顺序依次兜底重试（仅列出免密预设与内置大模型，会自动跳过当前主接口）。"
   },
   "proxy_url": {
     "description": "HTTP 代理地址（可选）",
@@ -278,7 +278,7 @@
     "condition": {
       "api_provider": "custom_http"
     },
-    "hint": "JSON 对象格式，支持 {{api_key}} 占位符。"
+    "hint": "JSON 对象格式，强烈建议敏感密钥写在上方“API Key / 密钥”并用 {{api_key}} 占位符引用，避免明文暴露。"
   },
   "custom_http_body": {
     "description": "自定义 HTTP 请求体模板 (POST 时生效)",
@@ -336,7 +336,7 @@
           "/fy",
           "/翻译"
         ],
-        "hint": "内置默认 /fy、/翻译，可自由增删或修改（例如 /tl、tr、!tl、翻译：等）；清空列表则停用普通翻译唤醒词，保存后立即生效。"
+        "hint": "内置默认 /fy、/翻译，可自由增删或修改（带符号如 /tl、!tl、翻译：可直接触发；裸词如 tr 需配合 @机器人 或 AstrBot 唤醒前缀）；清空列表则停用。"
       },
       "custom_ai_wake_words": {
         "description": "AI 翻译唤醒词（强制调用 AI 提供商）",

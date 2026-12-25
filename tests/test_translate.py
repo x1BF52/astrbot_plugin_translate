@@ -1930,6 +1930,764 @@ class ServiceAndPluginMockTests(unittest.IsolatedAsyncioTestCase):
 
         await plugin.terminate()
 
+    async def test_improved_language_matching_detection_and_cache(self):
+        # 1. Command parsing: unambiguous short codes, full English names, natural Chinese syntax,
+        #    Unicode arrows, -s/--from + -t/--to, and strict collision guards.
+        p = translator.parse_command_args("ja hello world")
+        self.assertEqual((p.target_lang, p.text), ("ja", "hello world"))
+        p = translator.parse_command_args("jp good morning")
+        self.assertEqual((p.target_lang, p.text), ("ja", "good morning"))
+        p = translator.parse_command_args("kr good night")
+        self.assertEqual((p.target_lang, p.text), ("ko", "good night"))
+        p = translator.parse_command_args("ko 你好")
+        self.assertEqual((p.target_lang, p.text), ("ko", "你好"))
+        p = translator.parse_command_args("zh Hello world")
+        self.assertEqual((p.target_lang, p.text), ("zh-CN", "Hello world"))
+        p = translator.parse_command_args("english 你好世界")
+        self.assertEqual((p.target_lang, p.text), ("en", "你好世界"))
+        p = translator.parse_command_args("japanese hello")
+        self.assertEqual((p.target_lang, p.text), ("ja", "hello"))
+        p = translator.parse_command_args("繁體中文 你好")
+        self.assertEqual((p.target_lang, p.text), ("zh-TW", "你好"))
+        p = translator.parse_command_args("日語 你好")
+        self.assertEqual((p.target_lang, p.text), ("ja", "你好"))
+
+        # Ambiguous 2-letter codes guarded before BOTH ASCII and everyday Chinese chat text
+        for phrase in (
+            "en route to work",
+            "de la vida",
+            "it is fine",
+            "id card",
+            "no problem",
+            "hi there",
+            "el mundo",
+            "UK government announces policy",
+            "KO punch in round 2",
+            "ko punch",
+            "hi 大家好",
+            "no 我不去",
+            "it 很好看",
+            "IT 支持",
+            "he 是我朋友",
+            "de 什么",
+            "uk 你好",
+        ):
+            parsed = translator.parse_command_args(phrase)
+            self.assertIsNone(parsed.target_lang, phrase)
+            self.assertEqual(parsed.text, phrase)
+
+        p = translator.parse_command_args("en 1234567890123456 你好")
+        self.assertEqual((p.target_lang, p.text), ("en", "1234567890123456 你好"))
+        p = translator.parse_command_args("th 你好")
+        self.assertEqual((p.target_lang, p.text), ("th", "你好"))
+        p = translator.parse_command_args("italian 你好")
+        self.assertEqual((p.target_lang, p.text), ("it", "你好"))
+
+        # Colon guard prevents both uppercase AND lowercase "id: 12345" / "it: support" / "no: 5"
+        for colon_phrase in (
+            "ID: 12345",
+            "id: 12345",
+            "IT: helpdesk",
+            "it: support",
+            "Hi: how are you",
+            "No: I disagree",
+            "no: 5",
+        ):
+            parsed = translator.parse_command_args(colon_phrase)
+            self.assertIsNone(parsed.target_lang, colon_phrase)
+            self.assertEqual(parsed.text, colon_phrase)
+        p = translator.parse_command_args("id: 你好")
+        self.assertEqual((p.target_lang, p.text), ("id", "你好"))
+        p = translator.parse_command_args("EN: hello")
+        self.assertEqual((p.target_lang, p.text), ("en", "hello"))
+        p = translator.parse_command_args("英语 : 你好")
+        self.assertEqual((p.target_lang, p.text), ("en", "你好"))
+
+        # Natural Chinese pairs, target prefixes, spaced/Unicode arrows, -v dedupe, and -s/--from
+        p = translator.parse_command_args("日→中 株式会社")
+        self.assertEqual((p.source_lang, p.target_lang, p.text), ("ja", "zh-CN", "株式会社"))
+        p = translator.parse_command_args("en -> zh Hello")
+        self.assertEqual((p.source_lang, p.target_lang, p.text), ("en", "zh-CN", "Hello"))
+        p = translator.parse_command_args("→ja 你好")
+        self.assertEqual((p.source_lang, p.target_lang, p.text), ("auto", "ja", "你好"))
+        p = translator.parse_command_args("en=>zh Hello")
+        self.assertEqual((p.source_lang, p.target_lang, p.text), ("en", "zh-CN", "Hello"))
+        p = translator.parse_command_args("-v -v hello")
+        self.assertEqual((p.voice, p.text), (True, "hello"))
+        p = translator.parse_command_args("-s ja -t zz hi")
+        self.assertEqual((p.source_lang, p.target_lang, p.text), ("auto", None, "-s ja -t zz hi"))
+        p = translator.parse_command_args("中译英 你好")
+        self.assertEqual((p.source_lang, p.target_lang, p.text), ("zh-CN", "en", "你好"))
+        p = translator.parse_command_args("日译中：株式会社")
+        self.assertEqual((p.source_lang, p.target_lang, p.text), ("ja", "zh-CN", "株式会社"))
+        p = translator.parse_command_args("简译繁 你好")
+        self.assertEqual((p.source_lang, p.target_lang, p.text), ("zh-CN", "zh-TW", "你好"))
+        p = translator.parse_command_args("sp 你好")
+        self.assertEqual((p.target_lang, p.text), ("es", "你好"))
+        p = translator.parse_command_args("中译英")
+        self.assertEqual((p.source_lang, p.target_lang, p.text), ("auto", None, "中译英"))
+        p = translator.parse_command_args("->ja->zh hi")
+        self.assertIsNone(p.target_lang)
+        self.assertEqual(p.text, "->ja->zh hi")
+        p = translator.parse_command_args("翻译成日语 今天天气不错")
+        self.assertEqual((p.target_lang, p.text), ("ja", "今天天气不错"))
+        p = translator.parse_command_args("翻成英文", has_media=True)
+        self.assertEqual((p.target_lang, p.text), ("en", ""))
+        p = translator.parse_command_args("-s ja -t zh 株式会社")
+        self.assertEqual((p.source_lang, p.target_lang, p.text), ("ja", "zh-CN", "株式会社"))
+        p = translator.parse_command_args("-s ja 株式会社")
+        self.assertEqual((p.source_lang, p.target_lang, p.text), ("ja", None, "株式会社"))
+
+        # BCP-47 region fallback & rejection of invalid hyphenated garbage
+        self.assertEqual(translator.normalize_lang("fr-CA"), "fr")
+        self.assertEqual(translator.normalize_lang("zh_Hant"), "zh-TW")
+        self.assertEqual(translator.normalize_lang("zh-SG"), "zh-CN")
+        self.assertIsNone(translator.normalize_lang("ja->zh"))
+        self.assertIsNone(translator.normalize_lang("en-route"))
+        self.assertIsNone(translator.normalize_lang("zh-whatever"))
+        self.assertEqual(translator.get_lang_label("swe"), "瑞典语")
+        self.assertEqual(translator.get_lang_label("dan"), "丹麦语")
+        self.assertEqual(translator.get_lang_label("yue"), "粤语")
+        self.assertEqual(translator.get_lang_label("wyw"), "文言文")
+
+        # 2. Improved script detection & mixed-language routing
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("请帮我修复 AstrBot plugin 的 TypeError bug"),
+            ("zh-CN", "high"),
+        )
+        self.assertEqual(
+            translator.resolve_target_lang("请帮我修复 AstrBot plugin 的 TypeError bug", "auto_zh_en"),
+            "en",
+        )
+        self.assertEqual(
+            translator.resolve_target_lang("How to fix TypeError in Python? 谢谢", "auto_zh_en"),
+            "zh-CN",
+        )
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("今天真的很累 (・ω・)ノ"),
+            ("zh-CN", "high"),
+        )
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("今天好累 (・ω・)ノ")[0],
+            "zh-CN",
+        )
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("Hello (・ω・)ノ"),
+            ("en", "low"),
+        )
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("Hi (・ω・)"),
+            ("en", "low"),
+        )
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("東京(とうきょう)"),
+            ("ja", "high"),
+        )
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("東京（コーヒー）"),
+            ("ja", "high"),
+        )
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("约翰・史密斯"),
+            ("zh-CN", "high"),
+        )
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("她很開心"),
+            ("zh-TW", "high"),
+        )
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("這個東西很好"),
+            ("zh-TW", "high"),
+        )
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("准許臺灣申請"),
+            ("zh-TW", "high"),
+        )
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("你在幹嘛"),
+            ("zh-TW", "high"),
+        )
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("Python 代码"),
+            ("zh-CN", "high"),
+        )
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("ㅋㅋㅋ"),
+            ("ko", "high"),
+        )
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("Türkçe test"),
+            ("tr", "high"),
+        )
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("Merhaba dünya"),
+            ("tr", "high"),
+        )
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("Köszönöm szépen"),
+            ("hu", "high"),
+        )
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("você está bem?"),
+            ("pt", "high"),
+        )
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("Äpple"),
+            ("sv", "high"),
+        )
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("Bună ziua"),
+            ("ro", "high"),
+        )
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("mulţumesc"),
+            ("ro", "high"),
+        )
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("bonjour"),
+            ("fr", "high"),
+        )
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("Café über"),
+            ("de", "high"),
+        )
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("Él está en casa"),
+            ("en", "low"),
+        )
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("你好ㅋ"),
+            ("zh-CN", "high"),
+        )
+        self.assertEqual(translator.detect_script_lang_with_confidence("你好"), ("zh-CN", "high"))
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("歡迎來到台灣"), ("zh-TW", "high")
+        )
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("東京駅 500円 経済発展"), ("ja", "high")
+        )
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("Teşekkürler güzel"), ("tr", "high")
+        )
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("Xin chào tiếng Việt"), ("vi", "high")
+        )
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("Dziękuję bardzo"), ("pl", "high")
+        )
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("Привіт світ"), ("uk", "high")
+        )
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("שלום עולם"), ("he", "high")
+        )
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("नमस्ते दुनिया"), ("hi", "high")
+        )
+        self.assertEqual(
+            translator.detect_script_lang_with_confidence("Καλημέρα κόσμε"), ("el", "high")
+        )
+        self.assertEqual(
+            translator.resolve_target_lang("株式会社", "auto_zh_en", None, source_lang="ja"),
+            "zh-CN",
+        )
+
+        # Standalone Japanese postal line folds adjacent pure shared Kanji into 'ja'
+        jp_addr = "〒160-0022\n東京都新宿区\nShinjuku-ku, Tokyo"
+        blocks = translator._split_mixed_script_blocks(jp_addr)
+        self.assertIsNotNone(blocks)
+        self.assertEqual(len(blocks), 2)
+        self.assertEqual(blocks[0][0], "ja")
+        self.assertIn("東京都新宿区", blocks[0][1])
+        self.assertEqual(blocks[1][0], "latin")
+
+        # 3. Upstream auto_zh_en flip + auto/explicit cache isolation + model cache invalidation
+        calls: list[tuple[str, str, str]] = []
+
+        def smart_handler(method, url, kw):
+            if "cn.bing.com/translator" in url:
+                return MockResponse(
+                    200,
+                    '<script>var params_AbusePreventionHelper = [1,"t",3600000];IG:"ABCDEF1234567890ABCDEF";</script>',
+                )
+            if "ttranslatev3" in url:
+                d = kw.get("data") or {}
+                txt = d.get("text", "")
+                frm = d.get("fromLang", "")
+                to = d.get("to", "")
+                calls.append((txt, frm, to))
+                if txt == "株式会社":
+                    if to == "zh-Hans":
+                        return MockResponse(
+                            200,
+                            [{"detectedLanguage": {"language": "ja"}, "translations": [{"text": "股份有限公司"}]}],
+                        )
+                    return MockResponse(
+                        200,
+                        [{"detectedLanguage": {"language": "ja"}, "translations": [{"text": "Co., Ltd."}]}],
+                    )
+                if txt == "check PR 状态":
+                    if to == "en":
+                        return MockResponse(
+                            200,
+                            [{"detectedLanguage": {"language": "zh-Hans"}, "translations": [{"text": "Check PR status"}]}],
+                        )
+                    return MockResponse(
+                        200,
+                        [{"detectedLanguage": {"language": "zh-Hans"}, "translations": [{"text": "check PR 状态"}]}],
+                    )
+                return MockResponse(
+                    200,
+                    [{"detectedLanguage": {"language": "en"}, "translations": [{"text": f"TR_{to}_{txt}"}]}],
+                )
+            if "clients5.google.com" in url:
+                # Non-language original string in item[1] must NOT be treated as detected_lang
+                return MockResponse(200, [["你好世界", "Hello world"]])
+            if "open.bigmodel.cn" in url:
+                model = (kw.get("json") or {}).get("model", "")
+                return MockResponse(200, {"choices": [{"message": {"content": f"MODEL_{model}"}}]})
+            return MockResponse(404, "not found")
+
+        sess = MockSession(smart_handler)
+        svc = translator.TranslationService(lambda: asyncio.sleep(0, result=sess))
+        cfg_bing = {"api_provider": "bing_cn", "default_target_lang": "auto_zh_en", "enable_auto_fallback": False}
+
+        # Pure Kanji detected as 'ja' by Bing auto-flips to zh-CN and clears ambiguity hint
+        r_jp = await svc.translate("株式会社", cfg_bing)
+        self.assertEqual(r_jp.target_lang, "zh-CN")
+        self.assertEqual(r_jp.translated_text, "股份有限公司")
+        self.assertEqual(r_jp.low_confidence_hint, "")
+
+        # Switching default_target_lang="en" (non-auto) must NOT hit auto_zh_en flipped cache
+        r_jp_fixed_en = await svc.translate(
+            "株式会社",
+            {"api_provider": "bing_cn", "default_target_lang": "en", "enable_auto_fallback": False},
+        )
+        self.assertEqual(r_jp_fixed_en.target_lang, "en")
+        self.assertEqual(r_jp_fixed_en.translated_text, "Co., Ltd.")
+
+        # Mixed short sentence misguessed locally as en -> Bing detects zh-Hans -> auto-flips to en!
+        r_mix = await svc.translate("check PR 状态", cfg_bing)
+        self.assertEqual(r_mix.target_lang, "en")
+        self.assertEqual(r_mix.translated_text, "Check PR status")
+
+        # Explicit target_lang="zh-CN" on the same text must NOT be poisoned by auto-flipped cache!
+        r_mix_explicit = await svc.translate("check PR 状态", cfg_bing, target_lang="zh-CN")
+        self.assertEqual(r_mix_explicit.target_lang, "zh-CN")
+
+        # Clients5 must not emit original text as detected_lang
+        r_c5 = await svc.translate(
+            "Hello world",
+            {"api_provider": "google_clients5", "enable_auto_fallback": False},
+            target_lang="zh-CN",
+        )
+        self.assertEqual(r_c5.translated_text, "你好世界")
+        self.assertEqual(r_c5.detected_lang, "")
+
+        # Model change in preset config key invalidates cache
+        r_m1 = await svc.translate(
+            "hi",
+            {"api_provider": "zhipu_free", "api_key": "k", "zhipu_model": "GLM-4-Flash-250414", "enable_auto_fallback": False},
+            target_lang="zh-CN",
+        )
+        r_m2 = await svc.translate(
+            "hi",
+            {"api_provider": "zhipu_free", "api_key": "k", "zhipu_model": "GLM-4.7-Flash", "enable_auto_fallback": False},
+            target_lang="zh-CN",
+        )
+        self.assertEqual(r_m1.translated_text, "MODEL_GLM-4-Flash-250414")
+        self.assertEqual(r_m2.translated_text, "MODEL_GLM-4.7-Flash")
+
+        # probe_presets distinguishes missing secondary credentials
+        probes = await svc.probe_presets({"api_key": "AK_ONLY"}, timeout_seconds=1.0)
+        by_key = {item.key: item for item in probes}
+        self.assertEqual(by_key["baidu_fanyi"].status, "needs_key")
+        self.assertIn("App ID", by_key["baidu_fanyi"].detail)
+        self.assertEqual(by_key["volcengine"].status, "needs_key")
+        self.assertEqual(by_key["aliyun_mt"].status, "needs_key")
+        self.assertEqual(by_key["zhipu_free"].status, "key_configured")
+
+        # redact_config_secrets masks secret tokens in custom_http_headers
+        redacted = translator.redact_config_secrets(
+            "Failed with header Bearer SUPER_SECRET_TOKEN_99",
+            {"custom_http_headers": '{"Authorization": "Bearer SUPER_SECRET_TOKEN_99"}'},
+        )
+        self.assertNotIn("SUPER_SECRET_TOKEN_99", redacted)
+
+        # /aify falls back to plugin LLM preset via typed NoAstrBotProviderError when no AstrBot provider exists
+        no_prov_ctx = types.SimpleNamespace(
+            get_config=lambda umo=None: {"wake_prefix": ["/"]},
+            get_using_provider=lambda umo=None: None,
+        )
+        plugin_fb = plugin_main.TranslatePlugin(
+            no_prov_ctx,
+            {
+                "api_provider": "zhipu_free",
+                "api_key": "k",
+                "zhipu_model": "GLM-4-Flash-250414",
+                "enable_auto_fallback": False,
+            },
+        )
+        plugin_fb._service = svc
+        out_aify_fb = [
+            x
+            async for x in plugin_fb.translate_ai_command(
+                AstrMessageEvent("aify hello", [Comp.Plain("/aify hello")]),
+                GreedyStr("hello"),
+            )
+        ]
+        self.assertEqual(len(out_aify_fb), 1)
+        self.assertIn("MODEL_GLM-4-Flash-250414", out_aify_fb[0])
+        await plugin_fb.terminate()
+
+        # Youdao rejects unsupported high-confidence languages (e.g. vi/tr) so fallback works,
+        # and does not flip same-language English lines to Chinese in mixed blocks
+        yd_fb_calls: list[str] = []
+
+        def yd_fb_handler(method, url, kw):
+            if "m.youdao.com/translate" in url:
+                yd_fb_calls.append(f"youdao:{(kw.get('data') or {}).get('type')}")
+                return MockResponse(200, '<ul id="translateResult"><li>Please check network</li></ul>')
+            if "api.mymemory.translated.net" in url:
+                yd_fb_calls.append("mymemory")
+                return MockResponse(200, {"responseStatus": 200, "responseData": {"translatedText": "你好越南语"}})
+            return MockResponse(404, "not found")
+
+        svc_yd = translator.TranslationService(lambda: asyncio.sleep(0, result=MockSession(yd_fb_handler)))
+        r_vi = await svc_yd.translate(
+            "Xin chào tiếng Việt",
+            {"api_provider": "youdao_web", "enable_auto_fallback": True, "fallback_providers": ["mymemory"]},
+        )
+        self.assertTrue(r_vi.fallback_used)
+        self.assertEqual(r_vi.provider_key, "mymemory")
+        self.assertEqual(r_vi.translated_text, "你好越南语")
+
+        r_mix_yd = await svc_yd.translate(
+            "Error: connection refused\n请检查网络配置",
+            {"api_provider": "youdao_web", "default_target_lang": "auto_zh_en", "enable_auto_fallback": False},
+        )
+        self.assertEqual(r_mix_yd.target_lang, "en")
+        self.assertIn("Error: connection refused", r_mix_yd.translated_text)
+        self.assertIn("Please check network", r_mix_yd.translated_text)
+
+        # Markdown dict formatting & speech target extraction for image OCR / LLM dict
+        md_entries = translator.format_dict_entries_markdown(
+            ["英 /ˈæpl/", "例句：An apple a day.", "发音：/ˈæpl/", "额外说明", "他/她"]
+        )
+        self.assertEqual(md_entries[0], "- **发音**：英 `/ˈæpl/`")
+        self.assertEqual(md_entries[1], "- **例句**：An apple a day.")
+        self.assertEqual(md_entries[2], "- **发音**：`/ˈæpl/`")
+        self.assertEqual(md_entries[3], "- 额外说明")
+        self.assertEqual(md_entries[4], "- 他/她")
+
+        self.assertEqual(
+            translator.select_speech_target(
+                "",
+                translator.TranslationResult("原文：Menu\n译文：菜单", "astrbot_llm", "LLM", "image", "zh-CN", "image"),
+            ),
+            ("菜单", "zh-CN"),
+        )
+        self.assertEqual(
+            translator.select_speech_target(
+                "苹果",
+                translator.TranslationResult(
+                    "apple\n发音：英 /ˈæpl/\n词典释义：\n• n. 苹果",
+                    "astrbot_llm",
+                    "LLM",
+                    "auto",
+                    "en",
+                    "zh-CN",
+                ),
+            ),
+            ("apple", "en"),
+        )
+
+    async def test_security_boundaries_and_plugin_registry_isolation(self):
+        # 1. SSRF protection rejects private, loopback, metadata, credentialed, and non-HTTP image URLs
+        for bad_url in (
+            "http://127.0.0.1/secret.png",
+            "http://localhost:8080/a.png",
+            "http://[::1]/a.png",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.5/internal.png",
+            "http://192.168.1.10/img.jpg",
+            "http://172.16.0.1/img.jpg",
+            "http://0.0.0.0/img.jpg",
+            "http://2130706433/img.jpg",
+            "http://0x7f000001/img.jpg",
+            "http://127.1/img.jpg",
+            "http://0177.0.0.1/img.jpg",
+            "http://0x7f.0.0.1/img.jpg",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "https://user:pass@example.com/a.png",
+            "ftp://example.com/a.png",
+            "data:text/html;base64,PHNjcmlwdD4=",
+            "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
+            "base64://SGVsbG8gd29ybGQ=",
+        ):
+            with self.assertRaises(translator.TranslationError, msg=bad_url):
+                translator._image_ref_to_openai_url_sync(bad_url)
+
+        self.assertEqual(
+            translator._image_ref_to_openai_url_sync("https://example.com/public.png"),
+            "https://example.com/public.png",
+        )
+
+        # 2. Local image sandboxing blocks sensitive system files AND arbitrary non-image files
+        with self.assertRaises(translator.TranslationError):
+            translator._image_ref_to_openai_url_sync("/etc/passwd")
+        with self.assertRaises(translator.TranslationError):
+            translator._image_ref_to_openai_url_sync("file:///etc/passwd")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_txt = pathlib.Path(tmpdir) / "secret.txt"
+            fake_txt.write_text("API_KEY=super_secret_data", encoding="utf-8")
+            with self.assertRaises(translator.TranslationError):
+                translator._image_ref_to_openai_url_sync(str(fake_txt))
+
+            fake_env = pathlib.Path(tmpdir) / ".env"
+            fake_env.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+            with self.assertRaises(translator.TranslationError):
+                translator._image_ref_to_openai_url_sync(str(fake_env))
+
+            real_png = pathlib.Path(tmpdir) / "ok.png"
+            real_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+            data_url = translator._image_ref_to_openai_url_sync(str(real_png))
+            self.assertTrue(data_url.startswith("data:image/png;base64,"))
+
+        # 3. Malformed custom_http_headers + URL query/userinfo secret redaction & custom HTTP error snippet
+        malformed_cfg = {
+            "api_key": "MY_API_KEY_123",
+            "baidu_app_id": "2026123456",
+            "custom_http_headers": '{"Authorization": "Bearer MALFORMED_HDR_SECRET", broken_json',
+        }
+        redacted = translator.redact_config_secrets(
+            "Err Bearer MALFORMED_HDR_SECRET HTTPS://tok_only@host.test/api?signature=SIG_99&token=QUERY_TOK_88&app=2026123456",
+            malformed_cfg,
+        )
+        self.assertNotIn("MALFORMED_HDR_SECRET", redacted)
+        self.assertNotIn("tok_only", redacted)
+        self.assertNotIn("SIG_99", redacted)
+        self.assertNotIn("QUERY_TOK_88", redacted)
+        self.assertNotIn("2026123456", redacted)
+
+        # Custom HTTP error body is redacted and length-capped
+        def err_http_handler(method, url, kw):
+            return MockResponse(502, "Bearer LEAKED_TOKEN_XYZ " + ("x" * 300))
+
+        svc_err = translator.TranslationService(
+            lambda: asyncio.sleep(0, result=MockSession(err_http_handler))
+        )
+        with self.assertRaises(translator.TranslationError) as ctx_err:
+            await svc_err.translate(
+                "hello",
+                {
+                    "api_provider": "custom_http",
+                    "custom_api_url": "https://custom.example.com/tr",
+                    "custom_http_body": '{"q": "{{text}}"}',
+                    "enable_auto_fallback": False,
+                },
+            )
+        self.assertNotIn("LEAKED_TOKEN_XYZ", str(ctx_err.exception))
+        self.assertLess(len(str(ctx_err.exception)), 180)
+
+        # 4. PluginRegistry multi-instance isolation (terminating one instance keeps another active)
+        from astrbot_plugin_translate import astrbot_compat
+
+        ctx = types.SimpleNamespace(get_config=lambda umo=None: {"wake_prefix": ["/"]})
+        p_a = plugin_main.TranslatePlugin(ctx, {"wake_settings": {"custom_wake_words": ["/tla"]}})
+        p_b = plugin_main.TranslatePlugin(ctx, {"wake_settings": {"custom_wake_words": ["/tlb"]}})
+        self.assertIs(astrbot_compat.PLUGIN_REGISTRY.get_active(p_b.__module__), p_b)
+        await p_b.terminate()
+        self.assertIs(astrbot_compat.PLUGIN_REGISTRY.get_active(p_a.__module__), p_a)
+        await p_a.terminate()
+        self.assertIsNone(astrbot_compat.PLUGIN_REGISTRY.get_active(p_a.__module__))
+
+        # 5. Image SSRF & local file sandbox checks run even for AstrBot built-in vision path
+        for unsafe_ref in (
+            "http://169.254.169.254/latest/meta-data",
+            "http://127.1/secret.png",
+            "/etc/passwd",
+            "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
+            "base64://SGVsbG8gd29ybGQ=",
+        ):
+            with self.assertRaises(translator.TranslationError, msg=unsafe_ref):
+                await svc_err.translate_images(
+                    image_urls=[unsafe_ref],
+                    user_text="",
+                    config={},
+                    astrbot_image_callback=lambda *a, **kw: asyncio.sleep(0, result="never"),
+                )
+
+        # 6. Direct image segment that fails to resolve shows clear error instead of help text
+        class BrokenImage(Comp.Image):
+            def __init__(self):
+                self.url = ""
+                self.file = ""
+                self.path = ""
+
+        p_img_err = plugin_main.TranslatePlugin(ctx, {})
+        out_broken = [
+            x
+            async for x in p_img_err.translate_command(
+                AstrMessageEvent("fy", [Comp.Plain("/fy"), BrokenImage()]),
+                GreedyStr(""),
+            )
+        ]
+        self.assertEqual(len(out_broken), 1)
+        self.assertIn("图片读取失败", out_broken[0])
+        await p_img_err.terminate()
+
+        # 7. Spoofed Data URL (PNG header with SVG payload) & corrupted full base64 tail rejected
+        for spoofed in (
+            "data:image/png;base64,PHN2Zz48L3N2Zz4=",
+            "data:image/png,not-base64-payload",
+            "base64://iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ" + ("A" * 32) + "!!!",
+        ):
+            with self.assertRaises(translator.TranslationError, msg=spoofed):
+                translator._image_ref_to_openai_url_sync(spoofed)
+
+        # 8. Unsafe image URL on component must NOT invoke convert_to_base64() I/O
+        io_called = False
+
+        class UnsafeRemoteImage(Comp.Image):
+            def __init__(self):
+                self.url = "http://127.0.0.1/secret.png"
+                self.file = ""
+                self.path = ""
+
+            async def convert_to_base64(self):
+                nonlocal io_called
+                io_called = True
+                return "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"
+
+        p_ssrf = plugin_main.TranslatePlugin(ctx, {})
+        out_ssrf = [
+            x
+            async for x in p_ssrf.translate_command(
+                AstrMessageEvent("fy", [Comp.Plain("/fy"), UnsafeRemoteImage()]),
+                GreedyStr(""),
+            )
+        ]
+        self.assertFalse(io_called)
+        self.assertIn("图片翻译失败", out_ssrf[0])
+        await p_ssrf.terminate()
+
+        # 9. --status redacts secrets embedded in custom_api_url
+        p_status = plugin_main.TranslatePlugin(
+            ctx,
+            {
+                "api_provider": "custom_http",
+                "custom_api_url": "https://alice:topsecret@api.example.com/tr?key=URL_KEY_77",
+            },
+        )
+        status_txt = p_status._build_status_text()
+        self.assertNotIn("topsecret", status_txt)
+        self.assertNotIn("URL_KEY_77", status_txt)
+        await p_status.terminate()
+        with self.assertRaises(translator.TranslationError):
+            await p_status._get_session()
+
+        # 10. New AstrBot llm_generate API raises NoAstrBotProviderError -> /aify falls back to plugin LLM
+        class NewApiNoProvCtx:
+            def get_config(self, umo=None):
+                return {"wake_prefix": ["/"]}
+
+            async def get_current_chat_provider_id(self, umo=None):
+                return ""
+
+            async def llm_generate(self, **kwargs):
+                raise AssertionError("should not be called when provider_id is empty")
+
+        svc_zhipu = translator.TranslationService(
+            lambda: asyncio.sleep(
+                0,
+                result=MockSession(
+                    lambda m, u, kw: MockResponse(
+                        200, {"choices": [{"message": {"content": "NEW_API_FALLBACK_OK"}}]}
+                    )
+                ),
+            )
+        )
+        p_new_api = plugin_main.TranslatePlugin(
+            NewApiNoProvCtx(),
+            {
+                "api_provider": "zhipu_free",
+                "api_key": "k",
+                "enable_auto_fallback": False,
+            },
+        )
+        p_new_api._service = svc_zhipu
+        out_new_fb = [
+            x
+            async for x in p_new_api.translate_ai_command(
+                AstrMessageEvent("aify hi", [Comp.Plain("/aify hi")]),
+                GreedyStr("hi"),
+            )
+        ]
+        self.assertIn("NEW_API_FALLBACK_OK", out_new_fb[0])
+        await p_new_api.terminate()
+
+        # 11. Session cache isolation for astrbot_llm + disabling fallback skips cached fallback result
+        llm_seen = 0
+
+        async def scoped_llm(txt, src, tgt, dict_mode=False):
+            nonlocal llm_seen
+            llm_seen += 1
+            return f"LLM_OUT_{llm_seen}"
+
+        r_s1 = await svc_zhipu.translate(
+            "hello",
+            {"api_provider": "astrbot_llm", "enable_auto_fallback": False},
+            target_lang="zh-CN",
+            llm_callback=scoped_llm,
+            cache_scope="session_A",
+        )
+        r_s2 = await svc_zhipu.translate(
+            "hello",
+            {"api_provider": "astrbot_llm", "enable_auto_fallback": False},
+            target_lang="zh-CN",
+            llm_callback=scoped_llm,
+            cache_scope="session_B",
+        )
+        self.assertNotEqual(r_s1.translated_text, r_s2.translated_text)
+
+        fb_calls = 0
+
+        def fb_toggle_handler(method, url, kw):
+            nonlocal fb_calls
+            fb_calls += 1
+            if "api.mymemory.translated.net" in url:
+                return MockResponse(429, "rate limited")
+            if "m.youdao.com/translate" in url:
+                return MockResponse(200, '<ul id="translateResult"><li>FB_YOUDAO</li></ul>')
+            return MockResponse(500, "err")
+
+        svc_fb_toggle = translator.TranslationService(
+            lambda: asyncio.sleep(0, result=MockSession(fb_toggle_handler))
+        )
+        r_fb_on = await svc_fb_toggle.translate(
+            "toggle test",
+            {"api_provider": "mymemory", "enable_auto_fallback": True, "fallback_providers": ["youdao_web"]},
+            source_lang="en",
+            target_lang="zh-CN",
+        )
+        self.assertTrue(r_fb_on.fallback_used)
+        with self.assertRaises(translator.TranslationError):
+            await svc_fb_toggle.translate(
+                "toggle test",
+                {"api_provider": "mymemory", "enable_auto_fallback": False},
+                source_lang="en",
+                target_lang="zh-CN",
+            )
+
+        # 12. Hyphenated arrow source tag (zh-CN->en) & DE/FR combo not misclassified as Turkish
+        p_hyp = translator.parse_command_args("zh-CN->en 你好世界")
+        self.assertEqual((p_hyp.source_lang, p_hyp.target_lang, p_hyp.text), ("zh-CN", "en", "你好世界"))
+        p_hyp2 = translator.parse_command_args("zh-TW -> ja 你好")
+        self.assertEqual((p_hyp2.source_lang, p_hyp2.target_lang, p_hyp2.text), ("zh-TW", "ja", "你好"))
+        self.assertNotEqual(translator.detect_script_lang("Café über ça"), "tr")
+
 
 class _UrllibResp:
     def __init__(self, status: int, body_bytes: bytes, final_url: str):
